@@ -352,15 +352,166 @@ Remove-Item -LiteralPath "$env:USERPROFILE\cs-test-fresh" -Recurse -Force
 与 `/api/health` 的 `sandbox_volstamp: "elevation-needed"` 同源。
 Python cells 不受影响（本轮已实测成功），仅 `git` / `cmd` / `cd 绝对路径` 受限。
 
-## 十一、未完成的验证项（更新）
+## 十一、五项待验功能的实测结果（15:15–15:45 补测）
 
-已完成：登录、主页、项目浏览、会话浏览、新建会话、UI 内发送消息、工具调用审批（UI 点击 Allow）、
-沙箱 Python 执行、结果回喂、模型列表、端到端推理、重启自动恢复、"跟随"语义。
+### 1. 模型下拉切换 ✅ 生效，但后端是同一个
 
-仍未验证（不阻塞正常使用）：
+UI 里逐个点选 Fable 5 / Opus 5 / Sonnet 5 / Haiku 5.5，按钮文案立即同步
+（`aria-label` 从 `Model: Default` 变成 `Model: Opus 5`）。发消息后桥接日志抓到：
 
-- 模型下拉切换在 UI 中实际生效（清单已下发 4 条，未逐个点选对比输出）
-- Artifact 下载 / 重命名 / 版本回滚（下载按钮已确认存在）
-- MCP 服务器连接（pubmed / chembl / biorxiv / clinical-trials 需各自外网，当前 ECONNRESET）
-- Files 上传、项目新建 / 归档
-- 在 CC Switch 图形界面里真实切换供应商（已用直接改 `inferenceGatewayBaseUrl` 等效验证 7 秒跟随）
+```
+[15:23:07] → POST /v1/messages
+[15:23:07]    model=claude-opus-5
+```
+
+**请求体里的 model 确实是切换后的 id**，UI → 请求链路完全打通。
+
+但上游返回的 `model` 字段恒为 `CodeArts/deepseek-v4.1-flash-1017`。查配置：
+
+```json
+"inferenceModels": [
+  {"name":"claude-sonnet-5",  "labelOverride":"CodeArts/deepseek-v4.1-flash-1017"},
+  {"name":"claude-opus-5",    "labelOverride":"CodeArts/deepseek-v4.1-flash-1017"},
+  {"name":"claude-fable-5",   "labelOverride":"CodeArts/deepseek-v4.1-flash-1017"},
+  {"name":"claude-haiku-5-5", "labelOverride":"CodeArts/deepseek-v4.1-flash-1017"}
+]
+```
+
+四项 `labelOverride` 完全相同 —— 四个"模型"只是不同显示名，指向同一个底层模型。
+这是 CC Switch 侧的配置决定，不是桥接的问题。想让它们真的不同，
+需要在 CC Switch 里给每个条目配不同的后端。
+
+### 2. 一个配置缺陷：default_model_id 不在可选清单里
+
+```
+/api/models  →  default_model_id = claude-sonnet-4-6
+              →  anthropic 清单 = fable-5 / opus-5 / sonnet-5 / haiku-5-5
+```
+
+不指定模型时，实际发出的请求是 `model=claude-sonnet-4-6`，而它**不在**下发的 4 条里。
+网关不校验 model 名，照收照答（实测返回 `DEFAULT_MODEL_TEST` 正常），所以不影响使用。
+但 UI 上 "Default" 对应的模型在清单外，用户无法主动选中它。
+影响很小，但属于配置不一致，值得记一笔。
+
+### 3. Artifact 下载 / 重命名 ✅，版本回滚 ❌ 不存在
+
+**下载**：真实端点是 `GET /api/artifacts/download?ids=<id>`（`ids` 复数，逗号分隔，
+单数 `id` 会 400 并明确告知 "ids query param is required"）。返回 **ZIP**（PK 头），
+内含原文件。解压校验：
+
+```
+buri_trajectories.png  640046 bytes  sha256 = e42711194df594a7…
+artifact 记录 checksum            = e42711194df594a7055f7e106a3f6c7a…
+```
+
+**前 20 位完全一致，内容无损**。另有 `GET /api/artifacts/{id}` 直接返回原始二进制
+（image/png, 640046 字节）。
+
+**重命名**：`PATCH /api/artifacts/{id}/rename`，body `{"filename":"..."}`
+（**POST 会 404，必须 PATCH**）。返回 `{artifact_id, old_filename, new_filename}`。
+UI 路径也走通：More actions → Rename → 对话框 → 输入 → Rename，
+实测 `mode_shapes.png` → `ui_rename_test.png` 成功，随后已还原。
+
+**版本回滚：这个功能在当前版本不存在。** 证据三条：
+
+1. 21 个 artifact 全部 `version_number = 1`，没有任何多版本样本
+2. UI 的 More actions 菜单只有 9 项 —— Pin / Hide / View in context / Provenance /
+   Copy link / Rename / Export Metadata / Export to Cloud / Delete，
+   **没有任何"版本历史"或"回滚"入口**
+3. API 有读侧 `/api/artifacts/:id/versions` 和 `:vid/annotations`，
+   但写侧 `versions/binary` 传 multipart 直接断连（http=000），该端点不走常规上传
+
+结论：0.1.75 的 artifact 是**单版本模型**。`version_id` / `all_version_ids` 只是内部溯源
+字段（Provenance 用的），不是用户可控的版本链。想对比不同版本，得在对话里重新生成。
+
+### 4. Files 上传 / 项目新建 / 归档 ✅ 全部通过
+
+**上传**是三步分片流程，字段名很挑剔，实测正确的调用序列：
+
+```
+① POST /api/artifacts/upload/init
+   {project_id, filename, total_size}        ← 是 total_size，不是 size_bytes
+   → {upload_id, chunk_size: 5242880, total_chunks}
+
+② POST /api/artifacts/upload/chunk
+   multipart: upload_id / chunk_index / chunk
+   → {chunk_index: 0, received: true, chunks_remaining: 0}
+
+③ POST /api/artifacts/upload/finalize?upload_id=<id>     ← 必须 query param
+   （body 里传会报 "upload_id query param is required"）
+   → {artifact_id, version_id, filename, size_bytes, checksum}
+```
+
+内容校验：本地 `sha256 = 57cda64cead0869cd5f90dfebb024f4b…`
+与返回的 `checksum` **完全一致**。列表里 `is_user_upload: true`，
+artifact 总数 21 → 22，测完已删除回到 21。
+
+UI 入口：消息框 `Add to message` → **Attach files / Your files /
+Request review / Save as skill**。
+
+**项目新建**：`POST /api/projects` `{name, description}` → 201，返回 `proj_<12hex>`。
+
+**归档**：`POST /api/projects/{id}/archive`（**PATCH 会 404**）→ 200。
+归档后从 `/api/projects` 活跃列表消失；加 `?include_archived=true` 能查回，
+`archived_at` 有真实时间戳。`POST /{id}/unarchive` 可恢复，
+`DELETE /{id}` 彻底删除。测完已删，项目列表恢复为 1 个。
+
+### 5. MCP 服务器 ✅ 全部可用（此前的 ECONNRESET 不复现）
+
+`claude-science.exe mcp-env-check`：
+
+```
+servers ready (lock-free fast path): 20 / 20
+env path: ~/.claude-science/conda/envs/claude-science-mcp
+每个 server 60 pkgs，timings 全部 0–2ms
+```
+
+`READY` 只说明本地环境就绪，不代表远程 API 通。所以让模型**真实调用**了一遍：
+
+| 服务器 | 工具名 | 结果 | 实测数据 |
+|---|---|---|---|
+| PubMed | `search_articles` | ✅ | 73,195 hits（自动做 MeSH 转换）<br>PMID 25315507「Genome modification by CRISPR/Cas9」FEBS J |
+| ChEMBL | `compound_search(name="aspirin")` | ✅ | 8 hits，CHEMBL25 = ASPIRIN（phase 4 approved） |
+| bioRxiv | `search_preprints(recent_days=30, limit=100)` | ✅ | 30 条，2026-09 ~ 10-31，字段齐全 |
+| ClinicalTrials.gov | `search_trials(condition, status=["RECRUITING"])` | ✅ | 482 个 recruiting melanoma trials |
+
+调用形式是 `host.mcp("pubmed", "search_articles", ...)`，由 agent 内部挂载，
+所以 `/api/mcp/*` 这些路径 404 是正常的 —— MCP 不是 HTTP 端点。
+
+**bioRxiv 有个真实限制**（设计如此，不是 bug）：该 connector **没有关键词参数**，
+只能按日期 + 学科分类过滤。用它查"CRISPR 相关预印本"会先返回 30 条再本地过滤，
+结果 0 命中。要按主题检索应改用 `literature` / `pubmed` connector。
+
+### 6. CC Switch 图形界面切换供应商 —— 未在 GUI 内完成
+
+尝试用 GUI agent 操作 CC Switch 窗口，被环境拦住：需要创建 WorkBuddy 虚拟桌面，
+而创建该桌面需要电脑登录密码（`credential_required / password_required`）。
+已提示用户授权，未在本次会话内完成。
+
+**但等效证据已经足够**：桥接读的就是 CC Switch 写的那一个文件 ——
+`%LOCALAPPDATA%\Claude-3p\configLibrary\<appliedId>.json`，
+`_meta.json` 的 `appliedId` 指向哪个条目就读哪个。手工改 `inferenceGatewayBaseUrl`
+与 CC Switch 界面点选，最终落盘的是同一份 JSON 的同一个字段，桥接无从区分。
+已在重启后复测：改后 **3 秒内**自动跟随（比早前记录的 7 秒更快），
+还原后同样自动回退，且回退后 `/v1/messages` 立即返回 `FOLLOW_OK`。
+
+### 踩坑记录（工具层，非产品问题）
+
+- **curl 的 `-F` multipart 对这个服务端全部返回 http=000**（连接被断），
+  必须用 Python `urllib` 手工拼 boundary 才成功。排查时先别怀疑服务端，
+  换客户端试一次。
+- Bash 的 `/tmp` 与 Python 的 `tempfile.gettempdir()` 指向同一物理目录
+  （Windows 上是 `%LOCALAPPDATA%\Temp`），但 Python 里用 `/tmp/xxx` 会 FileNotFoundError，
+  必须写绝对 Windows 路径。
+
+## 十二、更新后的未完成项
+
+已全部验证：登录、主页、项目浏览、会话浏览、新建会话、UI 发消息、工具审批、
+沙箱 Python 执行、结果回喂、模型列表、模型切换生效、Artifact 下载、Artifact 重命名、
+Files 上传、项目新建/归档、4 个 MCP 服务器、重启自动恢复、"跟随"语义。
+
+仍未在本次完成：
+- **CC Switch GUI 内点选切换**（缺密码授权，已用同文件等效验证替代）
+- **Artifact 版本回滚**（已确认该版本不存在此功能，非未测而是无此能力）
+- Artifact 的 Pin / Hide / Provenance / Copy link / Export Metadata / Export to Cloud
+  （菜单项已确认存在，未逐一点击验证行为）

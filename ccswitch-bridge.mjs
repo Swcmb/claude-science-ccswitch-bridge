@@ -415,6 +415,19 @@ const server = http.createServer((req, res) => {
   });
 
   if (req.method === "POST" || req.method === "PUT" || req.method === "PATCH") {
+    // 记下请求里的 model 字段：排查「UI 切模型到底有没有生效」这类问题时，这是唯一的一手证据。
+    // 只旁听 data 事件，不消费流，后面的 pipe 照常转发。
+    if (isChat) {
+      let peeked = false;
+      req.on("data", (chunk) => {
+        if (peeked) return;
+        peeked = true;
+        try {
+          const m = /"model"\s*:\s*"([^"]+)"/.exec(chunk.toString("utf8"));
+          if (m) log(`   model=${m[1]}`);
+        } catch { /* 首个 chunk 不完整时忽略 */ }
+      });
+    }
     req.pipe(upstream);
   } else {
     upstream.end();
