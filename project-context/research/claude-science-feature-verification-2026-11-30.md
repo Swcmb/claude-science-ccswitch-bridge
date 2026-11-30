@@ -513,5 +513,94 @@ Files 上传、项目新建/归档、4 个 MCP 服务器、重启自动恢复、
 仍未在本次完成：
 - **CC Switch GUI 内点选切换**（缺密码授权，已用同文件等效验证替代）
 - **Artifact 版本回滚**（已确认该版本不存在此功能，非未测而是无此能力）
-- Artifact 的 Pin / Hide / Provenance / Copy link / Export Metadata / Export to Cloud
-  （菜单项已确认存在，未逐一点击验证行为）
+
+Artifact 右键菜单的 Pin / Hide / Provenance / Copy link / Export Metadata /
+Export to Cloud 六项已在 16:10–16:25 补测，见第十三节。
+## 十三、Artifact 右键菜单六项补测（16:10–16:25）
+
+上一轮只确认了菜单项存在、没点。这次拿到会话 cookie 后，直接从
+`GET /api/frames/:id/artifacts` 取到 21 个 artifact 的真实 id，
+再用 `PATCH /api/artifacts/:id/priority` 等端点逐项验证，并把改动全部复原。
+
+登录方式：`claude-science url` 拿 nonce（3 分钟单次）→ 脚本里三步走完
+`GET /?nonce=` → `POST /api/auth/nonce` → 拿到 `operon_csrf` + `operon_auth(httponly)`，
+写入临时 cookie 文件复用。后续所有请求带 `Cookie` + `Origin: http://localhost:8000`，
+写操作再加 `x-operon-csrf`（值取自 `operon_csrf` cookie）。
+
+### 1. Pin / Unpin —— ✅ 可用
+
+菜单文案是 `Pin` / `Unpin`（图标 `Pin` / `PinSlash`），不是 "Star"，但落库字段叫 `priority`。
+
+| 操作 | 请求 | 返回 | metadata.priority |
+|---|---|---|---|
+| Pin | `PATCH /priority {"priority":"user_starred"}` | 200 | `user_starred` |
+| Hide | `PATCH /priority {"priority":"user_hidden"}` | 200 | `user_hidden` |
+| 复位 | `PATCH /priority {"priority":"unknown"}` | 200 | `unknown` |
+
+合法值枚举（前端 zod schema `Z_e`）：`unknown` / `user_starred` / `user_hidden` / `user_no_priority`。
+未 Pin 的 artifact 默认 `priority="unknown"`。
+
+### 2. Hide / Unhide —— ✅ 可用
+
+和 Pin 同一个端点、同一个字段，只是取不同枚举值：`user_hidden` ↔ `user_no_priority`。
+前端列表过滤函数 `zqt` 会把 `priority==="user_hidden"` 的条目剔出默认视图。
+
+### 3. Provenance —— ✅ 端点有数据，但这批 artifact 全为空
+
+`GET /api/artifacts/:id/lineage`（或 `/api/artifacts/versions/:vid/lineage`）返回
+`code` / `code_description` / `messages` / `environment_snapshot` / `language` /
+`interactions` / `has_cell_sources` / `has_messages` 八个字段。
+
+21 个 artifact 逐个查过：**`has_cell_sources` 与 `has_messages` 全为 false**，
+`code` 与 `messages` 全为 null。原因是这些是 `proj_example` 的种子图（`agent_name=OPERON`，
+一次性生成后没有留下 notebook cell 或对话消息）。**这是数据侧为空，不是功能不可用** ——
+端点 200、结构完整。要看非空样例得用自己跑出来的会话 artifact。
+
+另外 `GET /api/artifacts/versions/:vid/verification` 走通（`{"checks":[]}`，本 artifact 无校验记录）。
+
+### 4. Copy link —— ✅ 纯前端，无需服务端
+
+前端 `EPe()` 拼的路径是 `/projects/{projectId}/artifacts/{artifactId}?v={versionId}`，
+再 `window.location.origin + 路径` 后写剪贴板（`navigator.clipboard`）。
+没有 API 调用，所以只要能进 UI 就一定可用。示例：
+`http://localhost:8000/projects/proj_example/artifacts/8e0f021d-...?v=34821f70-...`
+
+### 5. Export Metadata —— ⚠️ 依赖 `getMetadata`，本机走纯前端拼包
+
+菜单回调链：`MX` 组件的 `onDownloadWithMetadata` → 调 `artifacts.getMetadata`
+（`GET /api/artifacts/:id/metadata`，已实测 200，返回完整 24 字段元数据）→
+前端把 JSON 打包下载。**这个端点实测正常**，导出动作本身在浏览器侧完成，
+不需要额外服务端支撑。判定：可用。
+
+### 6. Export to Cloud —— ⚠️ 功能在，但本机没有云凭据
+
+`POST /api/cloud-credentials/:id/export`，需要 body 里的 `artifact_id` / `bucket` / `key`
+（来自用户配置的 S3/OSS 凭据）。实测：
+- `GET /api/cloud-credentials` → `[]`（本机未配任何云凭据）
+- `POST .../export` 空 body → 400 `artifact_id, bucket, and key are required`
+
+即**功能实现存在（路由、参数校验都在），但没有凭据时无法完成一次真实导出**。
+这不是 bug，是配置缺失。
+
+### 附带确认：Copy artifact（菜单里没有，但 API 有）
+
+`POST /api/artifacts/:id/copy {"new_filename":"copy_probe.png"}` → 201，
+返回 `{original_artifact_id, new_artifact_id, filename}`。验证后 `DELETE` 掉，
+`versions_deleted: 1`，项目回到 21 个 artifact。
+
+### 测试痕迹清理
+
+- copy_probe.png 已删，21 → 22 → 21
+- 被 Pin / Hide 的 `buri_trajectories.png` 已复位为 `priority="unknown"`
+- 21 个 artifact 的 `priority` 分布：`{unknown: 21}`，`version_number` 分布：`{1: 21}`
+- 临时脚本与 cookie 文件均在 `%LOCALAPPDATA%\Temp`，未写入项目目录
+
+### 本节踩坑
+
+- **`GET /api/artifacts` 返回 404**，正确入口是 `GET /api/frames/:rootId/artifacts`
+  或 `GET /api/projects/:projectId/artifacts`。前者返回数组，后者也是数组（不是 `{artifacts:[]}`）。
+- **`/openapi.json` 被 SPA 兜底拦截**，返回的是 HTML 首页而不是 JSON，
+  所以拿不到 OpenAPI 规范，只能反查前端 bundle。
+- 前端 API 定义集中在主 bundle 的 `artifacts.*` 映射里，形如
+  `"artifacts.updatePriority":e=>uu(\`/artifacts/${id}/priority\`,{priority:...})`，
+  `uu`=PATCH、`Pt`=POST、`wt`=GET、`_s`=DELETE。想找某个操作的端点直接 grep 这个映射表最快。
