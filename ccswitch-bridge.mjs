@@ -1,0 +1,479 @@
+#!/usr/bin/env node
+// Claude Science × CC Switch 桥接守护
+//
+// 职责：
+//   1. 从 CC Switch 的 configLibrary 读出当前生效的网关配置（上游地址 + API Key）
+//   2. 维护 ~/.claude-science/.oauth-tokens/<id>.enc（Fernet），让 UI 认为已登录
+//   3. 监听本地端口，把请求转发到 CC Switch 网关，并修补 message_start 缺失字段
+//
+// 修补原因：CC Switch 网关的 message_start.message 缺 content/stop_reason/stop_sequence，
+// Claude Science 的流累积器执行 n.content.push(...) 时抛 TypeError。
+// 详见 project-context/research/claude-science-ccswitch-e2e-2026-11-30.md
+//
+// 用法：
+//   node ccswitch-bridge.mjs            # 前台运行
+//   node ccswitch-bridge.mjs --check    # 只检查配置与连通性，不启动监听
+//
+// 环境变量：
+//   CCS_BRIDGE_PORT     监听端口，默认 15722
+//   CCS_CONFIG_DIR      CC Switch 配置目录，默认 %LOCALAPPDATA%\Claude-3p\configLibrary
+//   CS_HOME             Claude Science 数据目录，默认 %USERPROFILE%\.claude-science
+
+import http from "node:http";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const PORT = Number(process.env.CCS_BRIDGE_PORT || 15722);
+const HOME = os.homedir();
+const CS_HOME = process.env.CS_HOME || path.join(HOME, ".claude-science");
+const CONFIG_DIR =
+  process.env.CCS_CONFIG_DIR ||
+  path.join(process.env.LOCALAPPDATA || path.join(HOME, "AppData", "Local"), "Claude-3p", "configLibrary");
+
+const TOKEN_DIR = path.join(CS_HOME, ".oauth-tokens");
+const KEY_FILE = path.join(CS_HOME, "encryption.key");
+const ACCOUNT_ID = "ccswitch0000000000000000000000000000";
+
+const loggingEnabled = !process.argv.includes("--quiet");
+function log(msg) {
+  if (loggingEnabled) console.log(`[${new Date().toISOString()}] ${msg}`);
+}
+
+// ---------------------------------------------------------------- CC Switch 配置
+
+function readGatewayConfig() {
+  const metaPath = path.join(CONFIG_DIR, "_meta.json");
+  if (!fs.existsSync(metaPath)) {
+    throw new Error(`CC Switch config library not found: ${metaPath}`);
+  }
+  const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+  const appliedId = meta.appliedId;
+  if (!appliedId) throw new Error("CC Switch _meta.json has no appliedId");
+
+  const entryPath = path.join(CONFIG_DIR, `${appliedId}.json`);
+  if (!fs.existsSync(entryPath)) {
+    throw new Error(`Applied entry missing: ${entryPath}`);
+  }
+  const entry = JSON.parse(fs.readFileSync(entryPath, "utf8"));
+
+  const baseUrl = entry.inferenceGatewayBaseUrl;
+  const apiKey = entry.inferenceGatewayApiKey;
+  if (!baseUrl || !apiKey) {
+    throw new Error("Applied entry has no inferenceGatewayBaseUrl / inferenceGatewayApiKey (is CC Switch in gateway mode?)");
+  }
+  return { baseUrl: baseUrl.replace(/\/+$/, ""), apiKey, appliedId };
+}
+
+// ---------------------------------------------------------------- Fernet
+
+const B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+function base64UrlEncode(buf) {
+  return buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_");
+}
+
+function base64UrlDecode(str) {
+  const norm = str.replace(/-/g, "+").replace(/_/g, "/");
+  return Buffer.from(norm, "base64");
+}
+
+function readOauthKey() {
+  if (!fs.existsSync(KEY_FILE)) {
+    throw new Error(`encryption.key missing at ${KEY_FILE} — start Claude Science once first`);
+  }
+  const text = fs.readFileSync(KEY_FILE, "utf8");
+  const m = text.match(/^OAUTH_ENCRYPTION_KEY=(.+)$/m);
+  if (!m) throw new Error("OAUTH_ENCRYPTION_KEY not found in encryption.key");
+  return base64UrlDecode(m[1].trim());
+}
+
+// Fernet: 0x80 | ts(8) | IV(16) | AES-128-CBC(PKCS7) | HMAC-SHA256(32)
+// key 32 字节：前 16 = HMAC 签名密钥，后 16 = AES 加密密钥
+function fernetEncrypt(plaintext, key) {
+  const signKey = key.subarray(0, 16);
+  const encKey = key.subarray(16, 32);
+  const iv = crypto.randomBytes(16);
+  const ts = Math.floor(Date.now() / 1000);
+  const tsBuf = Buffer.alloc(8);
+  tsBuf.writeUInt32BE(Math.floor(ts / 0x100000000), 0);
+  tsBuf.writeUInt32BE(ts >>> 0, 4);
+
+  const cipher = crypto.createCipheriv("aes-128-cbc", encKey, iv);
+  const ciphertext = Buffer.concat([cipher.update(Buffer.from(plaintext, "utf8")), cipher.final()]);
+
+  const body = Buffer.concat([Buffer.from([0x80]), tsBuf, iv, ciphertext]);
+  const hmac = crypto.createHmac("sha256", signKey).update(body).digest();
+  return base64UrlEncode(Buffer.concat([body, hmac]));
+}
+
+function fernetDecrypt(token, key) {
+  const raw = base64UrlDecode(token);
+  const body = raw.subarray(0, raw.length - 32);
+  const sig = raw.subarray(raw.length - 32);
+  const signKey = key.subarray(0, 16);
+  const expected = crypto.createHmac("sha256", signKey).update(body).digest();
+  if (!crypto.timingSafeEqual(sig, expected)) throw new Error("Fernet HMAC mismatch");
+  if (body[0] !== 0x80) throw new Error("bad Fernet version byte");
+  const iv = body.subarray(9, 25);
+  const ciphertext = body.subarray(25);
+  const decipher = crypto.createDecipheriv("aes-128-cbc", key.subarray(16, 32), iv);
+  return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
+}
+
+// ---------------------------------------------------------------- token 文件维护
+
+function tokenFilePath() {
+  return path.join(TOKEN_DIR, `${ACCOUNT_ID}.enc`);
+}
+
+function syncTokenFile(apiKey) {
+  const key = readOauthKey();
+  const payload = JSON.stringify({
+    access_token: apiKey,
+    refresh_token: null,
+    token_expires_at: "2099-01-01T00:00:00.000Z",
+    account_uuid: ACCOUNT_ID,
+    email: "",
+    provider: "gateway",
+    scopes: ["user:inference"],
+  });
+
+  fs.mkdirSync(TOKEN_DIR, { recursive: true });
+
+  // 清掉其它 .enc，UA() 要求恰好一个
+  for (const f of fs.readdirSync(TOKEN_DIR)) {
+    if (f.endsWith(".enc") && f !== `${ACCOUNT_ID}.enc`) {
+      fs.unlinkSync(path.join(TOKEN_DIR, f));
+      log(`removed stale token file: ${f}`);
+    }
+  }
+
+  const target = tokenFilePath();
+
+  // Fernet 每次随机 IV，密文必然不同；要比较就比解密后的明文
+  if (fs.existsSync(target)) {
+    try {
+      const existing = fernetDecrypt(fs.readFileSync(target, "utf8"), key);
+      if (existing === payload) {
+        log("token file already current");
+        return false;
+      }
+    } catch {
+      // 解不开就重写
+    }
+  }
+
+  const encrypted = fernetEncrypt(payload, key);
+  fs.writeFileSync(target, encrypted, "utf8");
+  // 自校验：解回来的必须与 payload 一致
+  const roundTrip = fernetDecrypt(encrypted, key);
+  if (roundTrip !== payload) throw new Error("Fernet round-trip verification failed");
+  log(`token file updated: ${target}`);
+  return true;
+}
+
+// ---------------------------------------------------------------- SSE 修补
+
+function patchEvent(obj) {
+  if (!obj || obj.type !== "message_start" || !obj.message) return obj;
+  const m = obj.message;
+  if (!Array.isArray(m.content)) m.content = [];
+  if (m.stop_reason === undefined) m.stop_reason = null;
+  if (m.stop_sequence === undefined) m.stop_sequence = null;
+  return obj;
+}
+
+function patchSSELine(line) {
+  if (!line.startsWith("data:")) return line;
+  const raw = line.slice(5).trim();
+  if (!raw || raw === "[DONE]") return line;
+  let obj;
+  try {
+    obj = JSON.parse(raw);
+  } catch {
+    return line;
+  }
+  if (!obj || obj.type !== "message_start") return line;
+  return "data: " + JSON.stringify(patchEvent(obj));
+}
+
+// ---------------------------------------------------------------- /v1/models 修补
+//
+// 为什么需要：Claude Science 的 Yan() 里有两道过滤
+//   1) b.filter((L) => !lV(L))         —— lV = Eh(id) || hRo(name)
+//   2) Van(b.filter(...))              —— 按 family 归并，要求 OB(id) 命中 claude-(opus|sonnet|haiku)-N
+// hRo(name) 正则是 /^[a-z][a-z0-9]*(?:-[a-z0-9]+)+$/ —— 专门用来剔除内部 slug 名。
+// 真实 Anthropic API 会下发 display_name:"Claude Sonnet 4.5"（含大写与空格）所以不命中；
+// CC Switch 网关只给 id 不给 display_name，代码回退 name=id="claude-sonnet-5"，正好命中该 slug 正则，
+// 于是 4 个模型全被当成内部模型丢掉，UI 模型选择器显示 "No models"。
+// 修法：给每条 model 补一个 Title Case 的 display_name，让 hRo 不命中。
+
+function humanizeModelId(id) {
+  // claude-haiku-5-5 → Claude Haiku 5.5 ； claude-sonnet-5 → Claude Sonnet 5
+  const parts = String(id).split("-").filter(Boolean);
+  const words = [];
+  for (const p of parts) {
+    if (/^\d+$/.test(p)) {
+      // 连续的数字段合并成 x.y（5,5 → 5.5）
+      if (words.length && /^[\d.]+$/.test(words[words.length - 1])) {
+        words[words.length - 1] = `${words[words.length - 1]}.${p}`;
+      } else {
+        words.push(p);
+      }
+    } else {
+      words.push(p.charAt(0).toUpperCase() + p.slice(1));
+    }
+  }
+  return words.join(" ");
+}
+
+function patchModelsJson(rawText) {
+  let obj;
+  try {
+    obj = JSON.parse(rawText);
+  } catch {
+    return null;
+  }
+  const list = Array.isArray(obj?.data) ? obj.data : Array.isArray(obj?.models) ? obj.models : null;
+  if (!list) return null;
+  let changed = 0;
+  for (const m of list) {
+    if (!m || typeof m !== "object" || !m.id) continue;
+    // 已有合法的 display_name（含大写/空格）就保留
+    if (typeof m.display_name === "string" && m.display_name && !/^[a-z][a-z0-9]*(?:-[a-z0-9]+)+$/.test(m.display_name)) {
+      continue;
+    }
+    m.display_name = humanizeModelId(m.id);
+    changed++;
+  }
+  if (!changed) return null;
+  return JSON.stringify(obj);
+}
+
+// ---------------------------------------------------------------- HTTP 代理
+
+let currentConfig = null;
+let lastConfigCheck = 0;
+const CONFIG_TTL_MS = 5000;
+
+function getConfig({ force = false } = {}) {
+  const now = Date.now();
+  if (!force && currentConfig && now - lastConfigCheck < CONFIG_TTL_MS) return currentConfig;
+  try {
+    const cfg = readGatewayConfig();
+    const changed = !currentConfig || currentConfig.baseUrl !== cfg.baseUrl || currentConfig.apiKey !== cfg.apiKey;
+    currentConfig = cfg;
+    lastConfigCheck = now;
+    if (changed) {
+      log(`gateway config: ${cfg.baseUrl}`);
+      syncTokenFile(cfg.apiKey);
+    }
+    return cfg;
+  } catch (e) {
+    if (!currentConfig) throw e;
+    log(`config re-read failed, using cached: ${e.message}`);
+    return currentConfig;
+  }
+}
+
+// 上游 URL 前缀可能带路径（如 /claude-desktop）
+function buildUpstreamPath(cfg, incomingUrl) {
+  const u = new URL(cfg.baseUrl);
+  const prefix = u.pathname.replace(/\/+$/, "");
+  const suffix = incomingUrl.startsWith("/") ? incomingUrl : `/${incomingUrl}`;
+  return prefix + suffix;
+}
+
+const server = http.createServer((req, res) => {
+  // 健康检查端点：不转发，直接回应
+  if (req.url === "/_bridge/health") {
+    let cfg = null;
+    try {
+      cfg = getConfig();
+    } catch (e) {
+      res.writeHead(503, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: false, error: e.message }));
+      return;
+    }
+    let tokenFiles = [];
+    let tokenOk = false;
+    try {
+      tokenFiles = fs.readdirSync(TOKEN_DIR).filter((f) => f.endsWith(".enc"));
+      tokenOk = tokenFiles.length === 1;
+    } catch {}
+    res.writeHead(tokenOk ? 200 : 503, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        ok: tokenOk,
+        upstream: cfg.baseUrl,
+        tokenFiles,
+        ssePatch: true,
+        modelPatch: true,
+        pid: process.pid,
+        uptimeSec: Math.round(process.uptime()),
+      })
+    );
+    return;
+  }
+
+  let cfg;
+  try {
+    cfg = getConfig();
+  } catch (e) {
+    res.writeHead(503, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: `bridge: ${e.message}` }));
+    return;
+  }
+
+  const upstreamUrl = new URL(cfg.baseUrl);
+  const headers = { ...req.headers, host: upstreamUrl.host };
+  if (!headers.authorization) headers.authorization = `Bearer ${cfg.apiKey}`;
+
+  const isChat = req.url.includes("/v1/messages");
+  // /v1/models 也要留痕：CC Switch 切后端后模型清单可能变，排查时第一眼要看这里
+  if (isChat || req.url.includes("/v1/models")) log(`→ ${req.method} ${req.url}`);
+
+  const upstream = http.request(
+    {
+      hostname: upstreamUrl.hostname,
+      port: upstreamUrl.port || 80,
+      path: buildUpstreamPath(cfg, req.url),
+      method: req.method,
+      headers,
+    },
+    (upRes) => {
+      const ctype = upRes.headers["content-type"] || "";
+      const isSSE = ctype.includes("event-stream") || ctype.includes("text/event-stream");
+
+      if (!isSSE) {
+        const isModels = req.url.includes("/v1/models");
+        if (isModels && (upRes.statusCode || 0) === 200) {
+          // 模型清单要补 display_name 再交出去，否则 UI 侧全被 hRo(slug) 过滤掉
+          const chunks = [];
+          upRes.on("data", (c) => chunks.push(c));
+          upRes.on("end", () => {
+            const text = Buffer.concat(chunks).toString("utf8");
+            const patchedModels = patchModelsJson(text);
+            const body = patchedModels ?? text;
+            const headers = { ...upRes.headers };
+            delete headers["content-length"];
+            headers["content-length"] = Buffer.byteLength(body);
+            res.writeHead(upRes.statusCode || 200, headers);
+            res.end(body);
+            log(`← ${upRes.statusCode} ${req.url.split("?")[0]} (json)${patchedModels ? " display_name patched" : ""}`);
+          });
+          upRes.on("error", (e) => {
+            log(`upstream body error: ${e.message}`);
+            res.end();
+          });
+          return;
+        }
+        res.writeHead(upRes.statusCode || 502, upRes.headers);
+        upRes.pipe(res);
+        if (isChat || isModels) {
+          log(`← ${upRes.statusCode} ${req.url.split("?")[0]} (json)`);
+        }
+        return;
+      }
+
+      res.writeHead(upRes.statusCode || 200, {
+        ...upRes.headers,
+        "cache-control": "no-cache",
+        "x-accel-buffering": "no",
+      });
+
+      let buf = "";
+      let patched = 0;
+      upRes.on("data", (chunk) => {
+        buf += chunk.toString("utf8");
+        const parts = buf.split("\n\n");
+        buf = parts.pop() ?? "";
+        for (const part of parts) {
+          const out = part.split("\n").map(patchSSELine).join("\n");
+          if (out !== part) patched++;
+          res.write(out + "\n\n");
+        }
+      });
+      upRes.on("end", () => {
+        if (buf.trim()) res.write(buf.split("\n").map(patchSSELine).join("\n"));
+        res.end();
+        if (isChat) log(`← ${upRes.statusCode} patched_events=${patched}`);
+      });
+      upRes.on("error", (e) => {
+        log(`upstream stream error: ${e.message}`);
+        res.end();
+      });
+    }
+  );
+
+  upstream.on("error", (e) => {
+    log(`upstream connect error: ${e.message}`);
+    res.writeHead(502, { "content-type": "application/json" });
+    res.end(JSON.stringify({ type: "error", error: { type: "api_error", message: String(e.message) } }));
+  });
+
+  if (req.method === "POST" || req.method === "PUT" || req.method === "PATCH") {
+    req.pipe(upstream);
+  } else {
+    upstream.end();
+  }
+});
+
+// ---------------------------------------------------------------- 启动
+
+function checkOnly() {
+  const cfg = readGatewayConfig();
+  console.log(`config dir : ${CONFIG_DIR}`);
+  console.log(`applied id : ${cfg.appliedId}`);
+  console.log(`upstream   : ${cfg.baseUrl}`);
+  console.log(`api key    : ${cfg.apiKey.slice(0, 12)}…`);
+  console.log(`token dir  : ${TOKEN_DIR}`);
+  const files = fs.existsSync(TOKEN_DIR) ? fs.readdirSync(TOKEN_DIR).filter((f) => f.endsWith(".enc")) : [];
+  console.log(`token files: ${files.length ? files.join(", ") : "(none)"}`);
+  if (!fs.existsSync(KEY_FILE)) {
+    console.log(`encryption : MISSING (${KEY_FILE})`);
+    process.exit(1);
+  }
+  const key = readOauthKey();
+  console.log(`encryption : ok (${key.length} bytes)`);
+  if (files.includes(`${ACCOUNT_ID}.enc`)) {
+    try {
+      const data = JSON.parse(fernetDecrypt(fs.readFileSync(tokenFilePath(), "utf8"), key));
+      console.log(`token check: ok, access_token=${String(data.access_token).slice(0, 12)}…, provider=${data.provider}`);
+    } catch (e) {
+      console.log(`token check: FAILED — ${e.message}`);
+      process.exit(1);
+    }
+  }
+}
+
+if (process.argv.includes("--check")) {
+  checkOnly();
+} else {
+  // 先抢端口，再动 token —— 保证只有唯一实例会写 .oauth-tokens
+  server.on("error", (e) => {
+    if (e.code === "EADDRINUSE") {
+      log(`port ${PORT} already in use — another bridge instance owns it, exiting cleanly`);
+      process.exit(0);
+    }
+    log(`fatal: ${e.message}`);
+    process.exit(1);
+  });
+
+  server.listen(PORT, "127.0.0.1", () => {
+    try {
+      syncTokenFile(readGatewayConfig().apiKey);
+    } catch (e) {
+      log(`initial token sync failed: ${e.message}`);
+    }
+    const cfg = currentConfig || readGatewayConfig();
+    log(`listening on http://127.0.0.1:${PORT} → ${cfg.baseUrl}`);
+    log("SSE patch active for message_start (content/stop_reason/stop_sequence)");
+  });
+  process.on("SIGINT", () => {
+    log("shutting down");
+    server.close(() => process.exit(0));
+  });
+}

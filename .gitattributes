@@ -1,0 +1,12 @@
+# 统一换行，避免 Windows/macOS 协作时 diff 全变
+* text=auto
+
+# PowerShell 脚本必须保持 CRLF，否则某些环境下解析异常
+*.ps1 text eol=crlf
+
+# Node 脚本保持 LF
+*.mjs text eol=lf
+*.js  text eol=lf
+
+# 文档
+*.md  text eol=lf

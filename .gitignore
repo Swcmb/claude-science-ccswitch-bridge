@@ -1,0 +1,22 @@
+# 本地运行状态 —— 绝不上传
+.workbuddy/
+
+# 日志
+*.log
+logs/
+
+# 依赖（本项目无依赖，留作保险）
+node_modules/
+package-lock.json
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+*.swp
+Desktop.ini
+Thumbs.db
+.DS_Store
+
+# 临时文件
+*.tmp
+*.bak
