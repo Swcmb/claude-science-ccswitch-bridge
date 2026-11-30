@@ -89,7 +89,15 @@ Claude Science GUI                       （自己 attach，无需环境变量�
 - Windows（PowerShell 脚本按 Windows 写；桥接本身是纯 Node，跨平台可自行改）
 - [Claude Science](https://claude.ai) 0.1.75 已安装（默认在 `%LOCALAPPDATA%\Programs\ClaudeScience`）
 - [CC Switch](https://github.com/farion1231/cc-switch) 已配置好一个可用的 Claude 供应商
-- Node.js 18+
+- **Node.js ≥ 22.5**（要 `node:sqlite` 内置模块；见下）
+
+> **为什么是 22.5 而不是 18**：CC Switch 新版本会把网关 Key 落盘成 `__sealed__:v1:` 密文，
+> 桥接需要读 `cc-switch.db` 才能取回明文，用的是 Node 22.5 才有的内置 `node:sqlite`。
+> **不需要 Python**、不需要任何 npm 依赖、不需要编译原生模块。
+>
+> 查版本：`node -v`。低于 22.5 时 `--check` 会明确报
+> `node:sqlite unavailable (...) Requires Node >= 22.5`——注意这**只**在你恰好遇上
+> sealed key 时才会触发；如果 CC Switch 配置里 Key 是明文，老版本 Node 也能跑。
 
 ### 启动
 
@@ -100,6 +108,14 @@ node ccswitch-bridge.mjs --check
 # 2) 拉起全链路（桥接 + daemon + GUI）
 powershell -ExecutionPolicy Bypass -File .\launch-claude-science.ps1
 ```
+
+三个 CLI 入口，都不监听端口：
+
+| 命令 | 作用 |
+|---|---|
+| `--check` | 体检：打印配置、Key 来源、token 文件状态，并解密自校验 |
+| `--restore-tokens` | 把桥接"让位"备份的原生 `.enc` 搬回 `.oauth-tokens` |
+| `--quiet` | 静音日志（可与上面两个组合） |
 
 首次运行若提示未登录，取一次性链接并打开：
 
@@ -149,15 +165,53 @@ t+3s  upstream: http://127.0.0.1:15721/claude-desktop-recheck
 
 ### 关于凭据
 
-本项目**不保存任何 API Key**。桥接每次从 CC Switch 的配置目录现读，读出来后
-只在内存里用，并且只在必要时写入 Fernet 加密的 token 文件。
+**Key 会持久化，但不是明文、也不只在内存里。** 说清楚免得误解：
+
+| 位置 | 存什么 | 形态 |
+|---|---|---|
+| CC Switch `configLibrary/*.json` | 网关 Key（本项目不写，只读） | 明文，或 CC Switch 自己写的 `__sealed__:v1:` 密文 |
+| `~/.cc-switch/cc-switch.db` | 同一把 Key（本项目只读） | 明文（CC Switch 自己的表） |
+| `~/.claude-science/.oauth-tokens/<id>.enc` | **同一把 Key**，作为 `access_token` | **Fernet 加密**（AES-128-CBC + HMAC-SHA256，密钥在 `~/.claude-science/encryption.key`） |
+
+也就是说：桥接为了让 Claude Science 的 UI 认为"已登录"，**必须**把 Key 写进那个 `.enc`
+文件——这是 Claude Science 自己的登录凭据格式，不写就登不进去。它落盘，只是不明文；
+能读 `encryption.key` 的人就能解开，所以别把 `.claude-science` 目录当安全区。
+
+除此之外不会有任何 Key 出现在：日志、命令行参数、环境变量文件、git 仓库、临时文件。
 
 **sealed key 回表**：CC Switch 新版本会把 `inferenceGatewayApiKey` 落盘成
 `__sealed__:v1:<base64>` 密文（给自家 UI 用的显示态，不是标准 DPAPI，直接
 `CryptUnprotectData` 会报 `data is invalid`）。这种值当 Bearer 发出去上游必 401。
 桥接检测到该前缀时，会自动从 `cc-switch.db` 的 `settings.claude_desktop_gateway_token`
-读取同一把明文 token 顶替（结果缓存 30s，避免在 5s 配置刷新路径上反复启动子进程）。
+读取同一把明文 token 顶替（结果缓存 30s，避免在 5s 配置刷新路径上反复开库）。
 `--check` 会打印 `(source: config|db)` 标明当前 Key 的来源。
+
+### Token 文件的备份与恢复
+
+Claude Science 的 `UA()` 要求 `.oauth-tokens` 里**恰好一个** `.enc`。所以桥接同步时，
+其他 `.enc` 必须"让位"——但**绝不直接删**，因为它们可能是你原生 Anthropic 官方登录的
+凭据。桥接会：
+
+1. 把非桥接的 `.enc` 复制到 `~/.claude-science/.oauth-tokens.bak/<ISO时间戳>__<原名>`
+2. 往同目录 `manifest.json` 追加一条记录（原名、备份名、时间、原因、字节数）
+3. 备份成功后才删原文件；**备份失败则保留原文件**并打 WARN（宁可 `UA()` 报错，
+   也不能悄悄丢凭据）
+
+内容没变的重复备份会被复用，不会每次重启桥接都堆一份；`manifest.json` 走
+临时文件 + rename 的原子写，中途崩溃也不会把它写成截断的 JSON。万一真的损坏，
+会被改名成 `manifest.json.corrupt-<时间>` 留档，**不会静默覆盖**。
+
+想还原：
+
+```powershell
+node ccswitch-bridge.mjs --restore-tokens
+```
+
+会把每一个备份记录搬回 `.oauth-tokens`。若目标位置已有同名文件（不覆盖），
+另存为 `<原名>.restored`，第二次是 `.restored-2`，依次递增，两份都留着让你自己决定。
+注意：搬回来之后 `.oauth-tokens` 里会有多个 `.enc`，`UA()` 可能不再选中桥接那个——
+这是预期行为。manifest 里若有越界路径（`../` 之类），该条会被跳过并提示，
+不会把文件写到 `.claude-science` 之外。
 
 `probe-sse-fix-proxy.mjs` 是个更小的诊断脚本（只做 SSE 修补，不读配置），
 它需要手工给 Key，走环境变量：
@@ -196,6 +250,10 @@ project-context/research/ 逆向分析记录（见下）
 - **遥测 403**：`CliAnalyticsProvider` / `growthbook` 刷不出去，无害噪声。
 - **沙箱卷权限**：Windows 上若 `sandbox_volstamp` 为 `elevation-needed`，
   Python/R 正常，但 `git`、`cmd` 脚本、PowerShell 切绝对路径受限。点一下界面提示即可授权。
+- **`node:sqlite` 仍是实验特性**：Node 22.5–22.x 需要它读 `cc-switch.db`，未来版本
+  可能改 API。升级 Node 后若 `--check` 报 `node:sqlite unavailable` 或
+  `source: config` 变成报错，先跑 `node ccswitch-bridge.mjs --check` 复现，再看
+  `node -v` 是否跨了大版本。只有 CC Switch 把 Key 写成 sealed 时才会走到这条路。
 
 ---
 

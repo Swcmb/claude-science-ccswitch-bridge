@@ -25,7 +25,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
 
 const PORT = Number(process.env.CCS_BRIDGE_PORT || 15722);
 const HOME = os.homedir();
@@ -79,9 +79,10 @@ function readGatewayConfig() {
   if (isSealedKey(apiKey)) {
     const fromDb = readGatewayTokenFromDb();
     if (!fromDb) {
+      // 区分两种失败：运行时缺 sqlite / Node 太老 vs 库里真没有这条记录。
+      const why = lastDbTokenError || "settings.claude_desktop_gateway_token not found in cc-switch.db";
       throw new Error(
-        "inferenceGatewayApiKey is sealed (__sealed__:v1:) and cc-switch.db " +
-          "settings.claude_desktop_gateway_token is missing — cannot recover cleartext key"
+        `inferenceGatewayApiKey is sealed (__sealed__:v1:) and cleartext key could not be recovered: ${why}`
       );
     }
     apiKey = fromDb;
@@ -96,52 +97,87 @@ function isSealedKey(v) {
 }
 
 // 从 cc-switch.db 的 settings 表读明文 gateway token。
-// 用 python 的 sqlite3 复制后只读查询，避免给桥接引入 sqlite 依赖，也不锁正在用的库。
-// 关键：这个函数在 getConfig() 的刷新路径上（TTL 5s），而库有几十 MB，
-// 每次 spawn python + copy 会同步阻塞事件循环。所以结果要缓存，且只在 sealed 时才走这里。
+// 用 Node 内置的 node:sqlite（Node ≥ 22.5，无需外部依赖）以只读方式打开，
+// 不复制、不写库、不锁库。结果缓存：getConfig() 每 5s 刷新一次，每次都开库没必要。
+// 注意：node:sqlite 目前标记为实验特性，首次 require 会发 ExperimentalWarning；
+// 这里临时压掉这一条（只压 SQLite 实验警告，其他警告照常），保持日志干净。
 let cachedDbToken = null;
 let cachedDbTokenAt = 0;
 const DB_TOKEN_TTL_MS = 30_000;
+let sqliteModule = null;
+let sqliteLoadError = null;
+// 记录最近一次读库失败的原因，供上层拼出准确的报错文案
+let lastDbTokenError = null;
 
-function readGatewayTokenFromDb() {
-  const now = Date.now();
-  if (cachedDbToken && now - cachedDbTokenAt < DB_TOKEN_TTL_MS) return cachedDbToken;
-  if (!fs.existsSync(CCS_DB)) return null;
+function loadSqlite() {
+  if (sqliteModule) return sqliteModule;
+  if (sqliteLoadError) return null;
   try {
-    // 路径与临时文件名都通过 argv 传入 python，避免字符串拼接注入；临时文件用 mkstemp 保证唯一。
-    const py =
-      "import sqlite3,shutil,tempfile,os,sys\n" +
-      "src=sys.argv[1]\n" +
-      "fd,tmp=tempfile.mkstemp(prefix='ccs-token-ro-',suffix='.db')\n" +
-      "os.close(fd)\n" +
-      "try:\n" +
-      "    shutil.copy2(src,tmp)\n" +
-      "    c=sqlite3.connect(tmp)\n" +
-      "    r=c.execute(\"select value from settings where key='claude_desktop_gateway_token'\").fetchone()\n" +
-      "    print(r[0] if r else '')\n" +
-      "finally:\n" +
-      "    try: os.remove(tmp)\n" +
-      "    except OSError: pass\n";
-    const r = spawnSync("python", ["-c", py, CCS_DB], { encoding: "utf8", timeout: 15000 });
-    if (r.status !== 0) {
-      log(`read token from db failed: ${(r.stderr || "").trim().slice(0, 160)}`);
-      return null;
+    // 动态 require，仅在此路径上加载，避免主流程为它付启动成本
+    const req = createRequire(import.meta.url);
+    const orig = process.emitWarning;
+    process.emitWarning = (w, ...rest) => {
+      const msg = typeof w === "string" ? w : (w && w.message) || "";
+      if (/SQLite is an experimental feature/i.test(msg)) return;
+      return orig.call(process, w, ...rest);
+    };
+    try {
+      sqliteModule = req("node:sqlite");
+    } finally {
+      process.emitWarning = orig;
     }
-    const v = (r.stdout || "").trim();
-    if (v) {
-      cachedDbToken = v;
-      cachedDbTokenAt = now;
-    }
-    return v || null;
+    return sqliteModule;
   } catch (e) {
-    log(`read token from db error: ${e.message}`);
+    sqliteLoadError = e;
     return null;
   }
 }
 
-// ---------------------------------------------------------------- Fernet
+function readGatewayTokenFromDb() {
+  const now = Date.now();
+  if (cachedDbToken && now - cachedDbTokenAt < DB_TOKEN_TTL_MS) return cachedDbToken;
+  // 每次真正查询前清空上一次的失败原因。否则上一轮的报错会残留，
+  // 让"库里没有这条 record"被误报成"sqlite 不可用"。
+  lastDbTokenError = null;
+  if (!fs.existsSync(CCS_DB)) {
+    lastDbTokenError = `cc-switch.db not found at ${CCS_DB}`;
+    return null;
+  }
 
-const B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  const sqlite = loadSqlite();
+  if (!sqlite) {
+    lastDbTokenError =
+      `node:sqlite unavailable (${sqliteLoadError ? sqliteLoadError.message : "unknown"}). ` +
+      `Requires Node >= 22.5 (run \`node -v\` to check).`;
+    log(`read token from db failed: ${lastDbTokenError}`);
+    return null;
+  }
+
+  let db;
+  try {
+    db = new sqlite.DatabaseSync(CCS_DB, { readOnly: true });
+    const row = db.prepare("select value from settings where key = ?").get("claude_desktop_gateway_token");
+    const v = row && row.value ? String(row.value).trim() : "";
+    if (v) {
+      cachedDbToken = v;
+      cachedDbTokenAt = now;
+      lastDbTokenError = null;
+    }
+    return v || null;
+  } catch (e) {
+    lastDbTokenError = e.message;
+    log(`read token from db error: ${e.message}`);
+    return null;
+  } finally {
+    try {
+      if (db) db.close();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+// ---------------------------------------------------------------- Fernet
 
 function base64UrlEncode(buf) {
   return buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_");
@@ -215,11 +251,28 @@ function syncTokenFile(apiKey) {
 
   fs.mkdirSync(TOKEN_DIR, { recursive: true });
 
-  // 清掉其它 .enc，UA() 要求恰好一个
+  // UA() 要求"恰好一个" .enc，所以别的 .enc 必须让位 —— 但绝不删除。
+  // 它们可能是用户原生的 Anthropic 官方登录凭据；一律备份到 .oauth-tokens.bak，
+  // 可用 `--restore-tokens` 原样恢复。备份失败时保留原文件（宁可 UA() 报错，
+  // 也不能悄悄丢用户凭据）。
   for (const f of fs.readdirSync(TOKEN_DIR)) {
     if (f.endsWith(".enc") && f !== `${ACCOUNT_ID}.enc`) {
-      fs.unlinkSync(path.join(TOKEN_DIR, f));
-      log(`removed stale token file: ${f}`);
+      // 两步分开 try：备份成功后若删除失败，原文件还留着，但绝不能因此
+      // 报"备份失败"——那会让用户以为凭据没救回来。
+      let bak;
+      try {
+        bak = backupTokenFile(f, "displaced-by-bridge");
+      } catch (e) {
+        log(`WARN: could not back up ${f} (${e.message}); leaving it in place — UA() may see multiple tokens`);
+        continue;
+      }
+      try {
+        fs.unlinkSync(path.join(TOKEN_DIR, f));
+        log(`backed up & moved aside token file: ${f} → .oauth-tokens.bak/${bak}`);
+      } catch (e) {
+        // 备份已在，原文件还在（相当于两份），不影响凭据安全
+        log(`WARN: backed up ${f} to .oauth-tokens.bak/${bak} but could not remove original (${e.message})`);
+      }
     }
   }
 
@@ -245,6 +298,173 @@ function syncTokenFile(apiKey) {
   if (roundTrip !== payload) throw new Error("Fernet round-trip verification failed");
   log(`token file updated: ${target}`);
   return true;
+}
+
+// ---------------------------------------------------------------- token 备份 / 恢复
+//
+// 为什么需要：桥接为了让 Claude Science 的 UA() 认为"恰好已登录"，过去会删掉
+// .oauth-tokens 里除自己之外的所有 .enc。Claude Science 原生的 Anthropic 官方登录
+// 也存成 .enc —— 那样会把用户的官方凭据直接删掉，不可逆。
+// 现在的策略：只"让位"，不删除。把别的 .enc 复制到 .oauth-tokens.bak（文件名前缀
+// ISO 时间戳，扁平存放），并写一份 manifest 记录来源与时间。
+// 用户随时可用 --restore-tokens 原样搬回。
+
+const TOKEN_BAK_DIR = path.join(CS_HOME, ".oauth-tokens.bak");
+const TOKEN_BAK_MANIFEST = path.join(TOKEN_BAK_DIR, "manifest.json");
+
+// 判断 child 是否落在 dir 之内（用于校验 manifest 里的文件名没越界）
+function isInside(dir, child) {
+  const rel = path.relative(path.resolve(dir), path.resolve(child));
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+function readManifest() {
+  let raw;
+  try {
+    raw = fs.readFileSync(TOKEN_BAK_MANIFEST, "utf8");
+  } catch {
+    return []; // 文件不存在 = 还没备份过，正常情况
+  }
+  try {
+    const m = JSON.parse(raw);
+    if (!Array.isArray(m)) throw new Error("manifest root is not an array");
+    // 过滤掉缺字段/字段类型不对的条目，避免后续 path.join 拿到 undefined 直接抛错
+    return m.filter(
+      (e) => e && typeof e.original_name === "string" && typeof e.backup_name === "string"
+    );
+  } catch (e) {
+    // manifest 损坏：先改名留档，再当空处理。绝不能静默覆盖 ——
+    // 一旦覆盖，备份文件还在但索引没了，用户无从知道该恢复什么。
+    const bad = `${TOKEN_BAK_MANIFEST}.corrupt-${new Date().toISOString().replace(/[:.]/g, "-")}`;
+    try {
+      fs.renameSync(TOKEN_BAK_MANIFEST, bad);
+      log(`WARN: token manifest unreadable (${e.message}); kept as ${path.basename(bad)}`);
+    } catch {
+      log(`WARN: token manifest unreadable (${e.message}) and could not be moved aside`);
+    }
+    return [];
+  }
+}
+
+function writeManifest(list) {
+  fs.mkdirSync(TOKEN_BAK_DIR, { recursive: true });
+  // 原子写：先写同目录临时文件再 rename。直接覆写时若中途崩溃/断电，
+  // manifest 会变成截断的 JSON，下次被判为损坏，备份索引就丢了。
+  const tmp = `${TOKEN_BAK_MANIFEST}.tmp-${process.pid}-${Date.now()}`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(list, null, 2), "utf8");
+    fs.renameSync(tmp, TOKEN_BAK_MANIFEST);
+  } catch (e) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      /* 临时文件可能根本没建出来，忽略 */
+    }
+    throw e;
+  }
+}
+
+// 把一个"不属于桥接"的 .enc 备份到备份目录。返回备份后的文件名。
+// 内容未变的重复备份会被复用（返回已有备份名），避免每次重启桥接都把同一份文件再存一遍。
+// 失败抛错，由调用方决定是否忽略。
+function backupTokenFile(fileName, reason) {
+  fs.mkdirSync(TOKEN_BAK_DIR, { recursive: true });
+  const src = path.join(TOKEN_DIR, fileName);
+  const stat = fs.statSync(src);
+  const content = fs.readFileSync(src);
+
+  // 去重：已有同名 + 同内容的备份就直接复用
+  const manifest = readManifest();
+  for (const e of manifest) {
+    if (e.original_name !== fileName || e.size !== stat.size) continue;
+    const cand = path.join(TOKEN_BAK_DIR, e.backup_name);
+    if (!isInside(TOKEN_BAK_DIR, cand) || !fs.existsSync(cand)) continue;
+    try {
+      if (fs.readFileSync(cand).equals(content)) return e.backup_name;
+    } catch {
+      /* 读不动就当没匹配上，照常新建备份 */
+    }
+  }
+
+  // 目标名加时间戳前缀避免多次备份互相覆盖；附原文件名便于识别
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const destName = `${stamp}__${fileName}`;
+  const dest = path.join(TOKEN_BAK_DIR, destName);
+  fs.writeFileSync(dest, content);
+  try {
+    fs.chmodSync(dest, stat.mode);
+  } catch {
+    /* Windows 上 chmod 基本无意义，忽略 */
+  }
+  manifest.push({
+    original_name: fileName,
+    backup_name: destName,
+    backed_up_at: new Date().toISOString(),
+    reason,
+    size: stat.size,
+  });
+  writeManifest(manifest);
+  return destName;
+}
+
+function restoreTokens() {
+  const manifest = readManifest();
+  if (manifest.length === 0) {
+    const exists = fs.existsSync(TOKEN_BAK_MANIFEST);
+    console.log(
+      exists
+        ? `nothing to restore (${TOKEN_BAK_MANIFEST} exists but has no valid entries)`
+        : `no backed-up tokens found (${TOKEN_BAK_MANIFEST} does not exist)`
+    );
+    // 备份目录里可能还有备份文件（比如 manifest 损坏被留档后），提示用户别删
+    const stray = fs.existsSync(TOKEN_BAK_DIR)
+      ? fs.readdirSync(TOKEN_BAK_DIR).filter((f) => f.endsWith(".enc") || f.endsWith(".bak"))
+      : [];
+    if (stray.length) console.log(`  note: ${stray.length} file(s) still in ${TOKEN_BAK_DIR} — see .corrupt-* manifests for their originals`);
+    return 0;
+  }
+  fs.mkdirSync(TOKEN_DIR, { recursive: true });
+  let restored = 0;
+  let skipped = 0;
+  for (const entry of manifest) {
+    const src = path.join(TOKEN_BAK_DIR, entry.backup_name);
+    const dest = path.join(TOKEN_DIR, entry.original_name);
+    // 防御：manifest 是人可编辑的（也可能被别的程序改），路径必须落在预期目录内。
+    // 否则 "../foo" 之类会把文件写到 .claude-science 之外。
+    if (!isInside(TOKEN_DIR, dest) || !isInside(TOKEN_BAK_DIR, src)) {
+      console.log(`  ! suspicious path in manifest, skip: ${entry.original_name} / ${entry.backup_name}`);
+      continue;
+    }
+    if (!fs.existsSync(src)) {
+      console.log(`  ! missing backup file, skip: ${entry.backup_name}`);
+      continue;
+    }
+    // 目标位置已有同名文件：不覆盖，另起名以免破坏当前可用凭据。
+    // 编号递增而非固定 .restored，否则多次恢复会叠成 xx.restored.restored。
+    let target = dest;
+    if (fs.existsSync(dest)) {
+      let n = 1;
+      do {
+        target = `${dest}.restored${n > 1 ? `-${n}` : ""}`;
+        n++;
+      } while (fs.existsSync(target) && n < 100);
+      if (fs.existsSync(target)) {
+        console.log(`  ! too many restored copies for ${entry.original_name}, skip`);
+        continue;
+      }
+      skipped++;
+    }
+    fs.copyFileSync(src, target);
+    try {
+      fs.chmodSync(target, fs.statSync(src).mode);
+    } catch {
+      /* ignore */
+    }
+    console.log(`  ✓ ${entry.original_name} → ${path.basename(target)}`);
+    restored++;
+  }
+  console.log(`restore done: ${restored} restored` + (skipped ? `, ${skipped} written as *.restored (original occupied)` : ""));
+  return restored;
 }
 
 // ---------------------------------------------------------------- SSE 修补
@@ -329,7 +549,10 @@ function patchModelsJson(rawText) {
   } catch {
     return null;
   }
-  const list = Array.isArray(obj?.data) ? obj.data : Array.isArray(obj?.models) ? obj.models : null;
+  // 兼容两种返回形状：Anthropic 风格 {data:[...]} 与 OpenAI 风格 {models:[...]}
+  let list = null;
+  if (Array.isArray(obj?.data)) list = obj.data;
+  else if (Array.isArray(obj?.models)) list = obj.models;
   if (!list) return null;
   let changed = 0;
   for (const m of list) {
@@ -579,6 +802,11 @@ function checkOnly() {
 
 if (process.argv.includes("--check")) {
   checkOnly();
+} else if (process.argv.includes("--restore-tokens")) {
+  // 把桥接曾经"让位"备份的原生 .enc 搬回 .oauth-tokens。
+  // 注意：搬回后 .oauth-tokens 里会有多个 .enc，UA() 可能不再自动选中桥接的那一个，
+  // 之后运行桥接时它又会把非自己的文件重新备份走 —— 这是预期行为，不会丢数据。
+  restoreTokens();
 } else {
   // 先抢端口，再动 token —— 保证只有唯一实例会写 .oauth-tokens
   server.on("error", (e) => {
