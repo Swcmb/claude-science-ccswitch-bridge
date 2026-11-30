@@ -1,10 +1,27 @@
 // 临时验证代理：验证「补 content:[] 与缺失字段」能否修复 Claude Science 的流解析
 // 仅用于诊断。不持久化，不做产品化。
+//
+// SSE 修补逻辑复用 lib/sse-patch.mjs —— 与主桥接 ccswitch-bridge.mjs 是同一份实现。
+// 这一点很关键：过去这里单独写了一份 split("\n\n") + chunk.toString("utf8")，主桥接
+// 修好了 CRLF 与 UTF-8 分块后诊断脚本没跟上，于是出现"诊断说没问题、生产仍丢事件"
+// 的假象。现在只有一处实现，改哪儿都同步。
 import http from "node:http";
+import { createSSEStreamPatcher } from "./lib/sse-patch.mjs";
 
 const UPSTREAM = process.env.CCS_UPSTREAM || "http://127.0.0.1:15721/claude-desktop";
 const TOKEN = process.env.CCS_API_KEY || "";
 const PORT = Number(process.env.CCS_BRIDGE_PORT || 15722);
+
+const upstreamUrl = new URL(UPSTREAM);
+
+// 上游前缀可能带路径（如 /claude-desktop），必须保留。
+// 之前 `new URL(req.url, UPSTREAM)` 会把 "/v1/messages" 解析成 host 根路径，
+// 前缀被吃掉，实际打到 127.0.0.1:15721/v1/messages 而不是 .../claude-desktop/v1/messages。
+function buildUpstreamPath(incomingUrl) {
+  const prefix = upstreamUrl.pathname.replace(/\/+$/, "");
+  const suffix = incomingUrl.startsWith("/") ? incomingUrl : `/${incomingUrl}`;
+  return prefix + suffix;
+}
 
 if (!TOKEN) {
   console.error(
@@ -14,43 +31,19 @@ if (!TOKEN) {
   process.exit(1);
 }
 
-function fixMessageStart(obj) {
-  if (!obj || obj.type !== "message_start" || !obj.message) return obj;
-  const m = obj.message;
-  if (!Array.isArray(m.content)) m.content = [];
-  if (m.stop_reason === undefined) m.stop_reason = null;
-  if (m.stop_sequence === undefined) m.stop_sequence = null;
-  return obj;
-}
-
-// 逐行处理 SSE，只在 message_start 事件里补字段
-function patchSSELine(line) {
-  if (!line.startsWith("data:")) return line;
-  const raw = line.slice(5).trim();
-  if (!raw || raw === "[DONE]") return line;
-  let obj;
-  try {
-    obj = JSON.parse(raw);
-  } catch {
-    return line;
-  }
-  if (obj.type !== "message_start") return line;
-  fixMessageStart(obj);
-  return "data: " + JSON.stringify(obj);
-}
-
-const server = http.createServer(async (req, res) => {
-  const target = new URL(req.url, UPSTREAM);
+const server = http.createServer((req, res) => {
   console.log(`[proxy] ${req.method} ${req.url}`);
 
-  const headers = { ...req.headers, host: new URL(UPSTREAM).host };
+  const headers = { ...req.headers, host: upstreamUrl.host };
   if (!headers.authorization) headers.authorization = `Bearer ${TOKEN}`;
 
   const upstream = http.request(
     {
-      hostname: "127.0.0.1",
-      port: 15721,
-      path: target.pathname + target.search,
+      // 从 UPSTREAM 解析出的 host/port，别再硬编码 127.0.0.1:15721 ——
+      // 否则 CCS_UPSTREAM 只在 path 部分生效，改地址等于没改。
+      hostname: upstreamUrl.hostname,
+      port: upstreamUrl.port || 80,
+      path: buildUpstreamPath(req.url),
       method: req.method,
       headers,
     },
@@ -66,22 +59,13 @@ const server = http.createServer(async (req, res) => {
         "cache-control": "no-cache",
         connection: "keep-alive",
       });
-      let buf = "";
-      upRes.on("data", (chunk) => {
-        buf += chunk.toString("utf8");
-        // SSE 以空行分隔事件，最后一个不完整的事件留在 buf 里
-        const parts = buf.split("\n\n");
-        buf = parts.pop() ?? "";
-        for (const part of parts) {
-          const out = part.split("\n").map(patchSSELine).join("\n");
-          res.write(out + "\n\n");
-        }
-      });
+      // 增量 UTF-8 解码 + LF/CRLF/CR 三种分隔符，与主桥接同源。
+      const patcher = createSSEStreamPatcher({ write: (text) => res.write(text) });
+      upRes.on("data", (chunk) => patcher.push(chunk));
       upRes.on("end", () => {
-        if (buf.trim()) {
-          res.write(buf.split("\n").map(patchSSELine).join("\n"));
-        }
+        patcher.end();
         res.end();
+        console.log(`[proxy] stream done, patched_events=${patcher.patched}`);
       });
       upRes.on("error", () => res.end());
     }
