@@ -24,6 +24,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
+import { spawnSync } from "node:child_process";
 
 const PORT = Number(process.env.CCS_BRIDGE_PORT || 15722);
 const HOME = os.homedir();
@@ -31,6 +33,11 @@ const CS_HOME = process.env.CS_HOME || path.join(HOME, ".claude-science");
 const CONFIG_DIR =
   process.env.CCS_CONFIG_DIR ||
   path.join(process.env.LOCALAPPDATA || path.join(HOME, "AppData", "Local"), "Claude-3p", "configLibrary");
+
+// CC Switch 自己的 SQLite 库。当 configLibrary 里的 key 被写成 "__sealed__:v1:" 密文时，
+// 这里存着明文的 claude_desktop_gateway_token，是同一把 key 的可读来源。
+const CCS_DB =
+  process.env.CCS_DB || path.join(HOME, ".cc-switch", "cc-switch.db");
 
 const TOKEN_DIR = path.join(CS_HOME, ".oauth-tokens");
 const KEY_FILE = path.join(CS_HOME, "encryption.key");
@@ -59,11 +66,77 @@ function readGatewayConfig() {
   const entry = JSON.parse(fs.readFileSync(entryPath, "utf8"));
 
   const baseUrl = entry.inferenceGatewayBaseUrl;
-  const apiKey = entry.inferenceGatewayApiKey;
+  let apiKey = entry.inferenceGatewayApiKey;
   if (!baseUrl || !apiKey) {
     throw new Error("Applied entry has no inferenceGatewayBaseUrl / inferenceGatewayApiKey (is CC Switch in gateway mode?)");
   }
-  return { baseUrl: baseUrl.replace(/\/+$/, ""), apiKey, appliedId };
+
+  // CC Switch 新版本会把配置里的 key 落盘成 "__sealed__:v1:<base64 blob>"。
+  // 那是它给自家 UI 用的显示态（不是标准 DPAPI，直接 Unprotect 会报 "data is invalid"），
+  // 当 Bearer 发出去上游必 401。真正的明文 gateway token 存在 cc-switch.db 的
+  // settings.claude_desktop_gateway_token。所以见 sealed 就直接回表取。
+  let keySource = "config";
+  if (isSealedKey(apiKey)) {
+    const fromDb = readGatewayTokenFromDb();
+    if (!fromDb) {
+      throw new Error(
+        "inferenceGatewayApiKey is sealed (__sealed__:v1:) and cc-switch.db " +
+          "settings.claude_desktop_gateway_token is missing — cannot recover cleartext key"
+      );
+    }
+    apiKey = fromDb;
+    keySource = "db";
+  }
+
+  return { baseUrl: baseUrl.replace(/\/+$/, ""), apiKey, appliedId, keySource };
+}
+
+function isSealedKey(v) {
+  return typeof v === "string" && v.startsWith("__sealed__:");
+}
+
+// 从 cc-switch.db 的 settings 表读明文 gateway token。
+// 用 python 的 sqlite3 复制后只读查询，避免给桥接引入 sqlite 依赖，也不锁正在用的库。
+// 关键：这个函数在 getConfig() 的刷新路径上（TTL 5s），而库有几十 MB，
+// 每次 spawn python + copy 会同步阻塞事件循环。所以结果要缓存，且只在 sealed 时才走这里。
+let cachedDbToken = null;
+let cachedDbTokenAt = 0;
+const DB_TOKEN_TTL_MS = 30_000;
+
+function readGatewayTokenFromDb() {
+  const now = Date.now();
+  if (cachedDbToken && now - cachedDbTokenAt < DB_TOKEN_TTL_MS) return cachedDbToken;
+  if (!fs.existsSync(CCS_DB)) return null;
+  try {
+    // 路径与临时文件名都通过 argv 传入 python，避免字符串拼接注入；临时文件用 mkstemp 保证唯一。
+    const py =
+      "import sqlite3,shutil,tempfile,os,sys\n" +
+      "src=sys.argv[1]\n" +
+      "fd,tmp=tempfile.mkstemp(prefix='ccs-token-ro-',suffix='.db')\n" +
+      "os.close(fd)\n" +
+      "try:\n" +
+      "    shutil.copy2(src,tmp)\n" +
+      "    c=sqlite3.connect(tmp)\n" +
+      "    r=c.execute(\"select value from settings where key='claude_desktop_gateway_token'\").fetchone()\n" +
+      "    print(r[0] if r else '')\n" +
+      "finally:\n" +
+      "    try: os.remove(tmp)\n" +
+      "    except OSError: pass\n";
+    const r = spawnSync("python", ["-c", py, CCS_DB], { encoding: "utf8", timeout: 15000 });
+    if (r.status !== 0) {
+      log(`read token from db failed: ${(r.stderr || "").trim().slice(0, 160)}`);
+      return null;
+    }
+    const v = (r.stdout || "").trim();
+    if (v) {
+      cachedDbToken = v;
+      cachedDbTokenAt = now;
+    }
+    return v || null;
+  } catch (e) {
+    log(`read token from db error: ${e.message}`);
+    return null;
+  }
 }
 
 // ---------------------------------------------------------------- Fernet
@@ -197,6 +270,26 @@ function patchSSELine(line) {
   }
   if (!obj || obj.type !== "message_start") return line;
   return "data: " + JSON.stringify(patchEvent(obj));
+}
+
+// SSE 的事件/行分隔符。规范允许 LF、CRLF、CR 三种换行。
+// 为什么不能写死 "\n\n"：CRLF 的分隔符是 "\r\n\r\n"，其中并不包含 "\n\n" 子串
+// （两个 \n 之间夹着 \r），用 split("\n\n") 会整段识别不到、一路缓存到 end 才吐出，
+// 长文本 / 长时间科研任务的实时流式显示就会失效。
+const SSE_EVENT_BREAK = /\r\n\r\n|\n\n|\r\r/;
+const SSE_LINE_BREAK = /\r\n|\n|\r/;
+
+// 修补一个完整事件块，返回 { text, changed }。
+// 输出统一用 LF 拼行（下游再补 "\n\n"），changed 只反映 data 行是否真的被改过，
+// 避免「仅换行符归一化」被误计成一次修补。
+function patchSSEBlock(block) {
+  let changed = false;
+  const lines = block.split(SSE_LINE_BREAK).map((line) => {
+    const next = patchSSELine(line);
+    if (next !== line) changed = true;
+    return next;
+  });
+  return { text: lines.join("\n"), changed };
 }
 
 // ---------------------------------------------------------------- /v1/models 修补
@@ -384,20 +477,42 @@ const server = http.createServer((req, res) => {
         "x-accel-buffering": "no",
       });
 
+      // StringDecoder 做增量 UTF-8 解码：Http 的 chunk 边界可能正好切在一个汉字的
+      // 3 字节编码中间，逐块 chunk.toString("utf8") 会产出 U+FFFD 替换字符，
+      // 且不可逆——坏字节进了 buf，后续 JSON.parse 必失败、该事件直接丢失。
+      // StringDecoder 会把不完整的多字节序列留到下一次 write 再拼。
+      const decoder = new StringDecoder("utf8");
       let buf = "";
       let patched = 0;
-      upRes.on("data", (chunk) => {
-        buf += chunk.toString("utf8");
-        const parts = buf.split("\n\n");
-        buf = parts.pop() ?? "";
-        for (const part of parts) {
-          const out = part.split("\n").map(patchSSELine).join("\n");
-          if (out !== part) patched++;
-          res.write(out + "\n\n");
+
+      const drainEvents = (flush) => {
+        // 反复在「最早的」分隔符处切一刀，三种换行混用也能正确推进。
+        for (;;) {
+          const m = SSE_EVENT_BREAK.exec(buf);
+          if (!m) break;
+          const block = buf.slice(0, m.index);
+          buf = buf.slice(m.index + m[0].length);
+          if (block === "") continue; // 连续分隔符：空事件，跳过
+          const { text, changed } = patchSSEBlock(block);
+          if (changed) patched++;
+          res.write(text + "\n\n");
         }
+        // 流结束时把没有以分隔符收尾的残留也吐出去
+        if (flush && buf !== "") {
+          const { text, changed } = patchSSEBlock(buf);
+          if (changed) patched++;
+          res.write(text + "\n\n");
+          buf = "";
+        }
+      };
+
+      upRes.on("data", (chunk) => {
+        buf += decoder.write(chunk);
+        drainEvents(false);
       });
       upRes.on("end", () => {
-        if (buf.trim()) res.write(buf.split("\n").map(patchSSELine).join("\n"));
+        buf += decoder.end();
+        drainEvents(true);
         res.end();
         if (isChat) log(`← ${upRes.statusCode} patched_events=${patched}`);
       });
@@ -441,7 +556,7 @@ function checkOnly() {
   console.log(`config dir : ${CONFIG_DIR}`);
   console.log(`applied id : ${cfg.appliedId}`);
   console.log(`upstream   : ${cfg.baseUrl}`);
-  console.log(`api key    : ${cfg.apiKey.slice(0, 12)}…`);
+  console.log(`api key    : ${cfg.apiKey.slice(0, 12)}… (source: ${cfg.keySource})`);
   console.log(`token dir  : ${TOKEN_DIR}`);
   const files = fs.existsSync(TOKEN_DIR) ? fs.readdirSync(TOKEN_DIR).filter((f) => f.endsWith(".enc")) : [];
   console.log(`token files: ${files.length ? files.join(", ") : "(none)"}`);

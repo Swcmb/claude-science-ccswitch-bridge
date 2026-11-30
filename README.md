@@ -73,9 +73,12 @@ Claude Science GUI                       （自己 attach，无需环境变量�
 
 桥接做三件事：
 
-1. 从 CC Switch 的 `configLibrary` 读出当前生效的网关地址与 Key（不硬编码任何凭据）
+1. 从 CC Switch 的 `configLibrary` 读出当前生效的网关地址与 Key（不硬编码任何凭据；
+   key 被写成 `__sealed__:v1:` 密文时自动回退到 `cc-switch.db` 取明文）
 2. 维护 `~/.claude-science/.oauth-tokens/<id>.enc`，让 UI 认为已登录
-3. 转发请求，顺手修 `message_start` 与 `/v1/models`
+3. 转发请求，顺手修 `message_start` 与 `/v1/models`；SSE 解析按字节流增量解码
+   （`StringDecoder`，不怕 UTF-8 被切成两半），事件分隔符同时认 LF / CRLF / CR
+   （不怕上游用 `\r\n\r\n` 导致实时流式卡到响应结束）
 
 ---
 
@@ -135,18 +138,26 @@ t+3s  upstream: http://127.0.0.1:15721/claude-desktop-recheck
 
 ## 配置
 
-桥接读三个环境变量，都有默认值：
+桥接读四个环境变量，都有默认值：
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `CCS_BRIDGE_PORT` | `15722` | 监听端口 |
 | `CCS_CONFIG_DIR` | `%LOCALAPPDATA%\Claude-3p\configLibrary` | CC Switch 配置目录 |
+| `CCS_DB` | `%USERPROFILE%\.cc-switch\cc-switch.db` | CC Switch 自身的 SQLite 库（sealed key 回表用） |
 | `CS_HOME` | `%USERPROFILE%\.claude-science` | Claude Science 数据目录 |
 
 ### 关于凭据
 
 本项目**不保存任何 API Key**。桥接每次从 CC Switch 的配置目录现读，读出来后
 只在内存里用，并且只在必要时写入 Fernet 加密的 token 文件。
+
+**sealed key 回表**：CC Switch 新版本会把 `inferenceGatewayApiKey` 落盘成
+`__sealed__:v1:<base64>` 密文（给自家 UI 用的显示态，不是标准 DPAPI，直接
+`CryptUnprotectData` 会报 `data is invalid`）。这种值当 Bearer 发出去上游必 401。
+桥接检测到该前缀时，会自动从 `cc-switch.db` 的 `settings.claude_desktop_gateway_token`
+读取同一把明文 token 顶替（结果缓存 30s，避免在 5s 配置刷新路径上反复启动子进程）。
+`--check` 会打印 `(source: config|db)` 标明当前 Key 的来源。
 
 `probe-sse-fix-proxy.mjs` 是个更小的诊断脚本（只做 SSE 修补，不读配置），
 它需要手工给 Key，走环境变量：
