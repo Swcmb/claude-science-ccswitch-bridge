@@ -117,6 +117,11 @@ powershell -ExecutionPolicy Bypass -File .\launch-claude-science.ps1
 | `--restore-tokens` | 把桥接"让位"备份的原生 `.enc` 搬回 `.oauth-tokens` |
 | `--quiet` | 静音日志（可与上面两个组合） |
 
+`--check` **不会输出任何 Key 字符**，包括前后缀。它只报告校验所需的元信息：
+Key 来源（`source: config|db`）、长度、格式标记，以及 token 的 `access_token set`、
+长度、provider 和解密校验状态。上面"除此之外不会有任何 Key 出现在日志"的承诺覆盖
+`--check` 的终端输出——这是被自动化测试逐字符断言的（见下方「开发与测试」）。
+
 首次运行若提示未登录，取一次性链接并打开：
 
 ```powershell
@@ -226,16 +231,46 @@ node probe-sse-fix-proxy.mjs
 ## 目录
 
 ```
-ccswitch-bridge.mjs       主桥接守护（SSE 修补 + 模型列表修补 + token 维护）
+ccswitch-bridge.mjs       主桥接守护（编排 + 转发；自身不再重复实现修补逻辑）
 launch-claude-science.ps1 全链路启动器（桥接 → daemon → GUI）
 start-bridge.ps1          桥接后台启动（供计划任务调用）
 probe-sse-fix-proxy.mjs   最小诊断代理（只验证 SSE 修补是否够用）
+lib/                      共享纯逻辑：SSE / 模型列表 / Fernet / token 与 sealed key
+  sse-patch.mjs           SSE 事件修补 + 增量 UTF-8 解码 + CRLF/CR 分隔符
+  models-patch.mjs        /v1/models 的 display_name 补齐
+  fernet.mjs              Fernet 加解密（含 HMAC 校验）
+  token-store.mjs         .enc 同步/备份/恢复、sealed key 回表、status()
+test/                     零依赖单元测试（Node 内置 node:test）
 project-context/research/ 逆向分析记录（见下）
 ```
+
+共享 `lib/` 是刻意的：主桥接、`probe-sse-fix-proxy.mjs` 和测试 import **同一份**实现，
+不会出现"主桥接修好 CRLF / UTF-8，诊断脚本却还用旧 `split` 和逐块 `toString`"的漂移。
 
 `project-context/research/` 里是两份踩坑记录，包含我逆向 `claude-science.exe` 得到的
 具体证据：SSE 事件结构、模型过滤函数的实际代码、Fernet token 文件格式、
 登录链路的四步调用顺序。想自己改或排查，从这两份看起比读代码快。
+
+---
+
+## 开发与测试
+
+零 npm 依赖，直接用 Node 内置 test runner。仓库自带 GitHub Actions（`.github/workflows/test.yml`），
+push 到 `main` 或提 PR 时在 Node 22 上跑同一套测试；本地运行：
+
+```bash
+node --test test/*.test.mjs
+```
+
+当前 45 个用例，覆盖四类回归：
+
+| 测试文件 | 固化的回归点 |
+|---|---|
+| `test/sse-patch.test.mjs` | LF / CRLF / CR 三种分隔符即时推进、逐字节喂入的 UTF-8 多字节字符不产生 `U+FFFD`、末尾无终止符的 flush |
+| `test/token-store.test.mjs` | 原生 `.enc` 让位走备份而非删除、去重、manifest 原子写与损坏留档、越界路径跳过、恢复冲突另存 `.restored` |
+| `test/check-only.test.mjs` | 真实子进程跑 `--check`，逐字符断言不泄露 API Key / `access_token` 的任何前缀 |
+| `test/models-patch.test.mjs` | `/v1/models` 补齐 `display_name` 后不再命中 Claude Science 的 slug 过滤正则 |
+| `test/fernet.test.mjs` | 加解密往返、随机 IV、HMAC 篡改检测、错 key 拒绝 |
 
 ---
 
